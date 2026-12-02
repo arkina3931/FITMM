@@ -7,13 +7,30 @@ import os
 import numpy as np
 import pandas as pd
 import torch
+from collections import Counter
 from utils.metrics import metrics_dict
+from utils.popularity_slice import PopularitySliceEvaluator
 from torch.nn.utils.rnn import pad_sequence
 from utils.utils import get_local_time
 
 
 # These metrics are typical in topk recommendations
 topk_metrics = {metric.lower(): metric for metric in ['Recall', 'Recall2', 'Precision', 'NDCG', 'MAP']}
+
+
+def cal_gini(d_counter):
+    cum_degree = np.cumsum(sorted(np.append(d_counter, 0)))
+    sum_degree = cum_degree[-1]
+    if sum_degree == 0:
+        return 0.0
+    xarray = np.arange(len(cum_degree)) / (len(cum_degree) - 1)
+    yarray = cum_degree / sum_degree
+    if hasattr(np, "trapezoid"):
+        b_area = np.trapezoid(yarray, x=xarray)
+    else:
+        b_area = np.trapz(yarray, x=xarray)
+    a_area = 0.5 - b_area
+    return a_area / (a_area + b_area)
 
 
 class TopKEvaluator(object):
@@ -31,6 +48,11 @@ class TopKEvaluator(object):
         self.metrics = config['metrics']
         self.topk = config['topk']
         self.save_recom_result = config['save_recommended_topk']
+        self.pop_items = config['pop_items'] if 'pop_items' in config else None
+        self.warm_users = config['warm_users'] if 'warm_users' in config else None
+        self.pop_mask = None
+        self.pop_slice_evaluator = None
+        self.pop_slice_train_dataset_id = None
         self._check_args()
 
     def collect(self, interaction, scores_tensor, full=False):
@@ -99,7 +121,121 @@ class TopKEvaluator(object):
             for k in self.topk:
                 key = '{}@{}'.format(metric, k)
                 metric_dict[key] = round(value[k - 1], 4)
+        if is_test:
+            self._add_popularity_metrics(metric_dict, pos_items, topk_index)
+            self._add_user_group_metrics(metric_dict, pos_len_list, bool_rec_matrix, eval_data)
+            self._add_diversity_metrics(metric_dict, topk_index, eval_data)
+            self._add_popularity_slice_metrics(metric_dict, pos_items, topk_index, eval_data)
         return metric_dict
+
+    def _add_popularity_metrics(self, metric_dict, pos_items, topk_index):
+        if self.pop_items is None:
+            return
+
+        pop_pos_len_list = []
+        pop_bool_rec_matrix = []
+        niche_pos_len_list = []
+        niche_bool_rec_matrix = []
+
+        for gt_items, recommended_items in zip(pos_items, topk_index):
+            gt_pop = [item for item in gt_items if item in self.pop_items]
+            gt_niche = [item for item in gt_items if item not in self.pop_items]
+
+            if gt_pop:
+                pop_pos_len_list.append(len(gt_pop))
+                pop_bool_rec_matrix.append([item in gt_pop for item in recommended_items])
+            if gt_niche:
+                niche_pos_len_list.append(len(gt_niche))
+                niche_bool_rec_matrix.append([item in gt_niche for item in recommended_items])
+
+        self._append_group_metrics(metric_dict, 'Pop', pop_pos_len_list, pop_bool_rec_matrix)
+        self._append_group_metrics(metric_dict, 'Niche', niche_pos_len_list, niche_bool_rec_matrix)
+
+    def _add_user_group_metrics(self, metric_dict, pos_len_list, bool_rec_matrix, eval_data):
+        if self.warm_users is None:
+            return
+
+        eval_users = eval_data.get_eval_users()
+        if isinstance(eval_users, torch.Tensor):
+            eval_users = eval_users.cpu().numpy()
+        else:
+            eval_users = np.asarray(eval_users)
+
+        is_warm_mask = np.asarray([user in self.warm_users for user in eval_users], dtype=bool)
+        pos_len_array = np.asarray(pos_len_list)
+        self._append_group_metrics(
+            metric_dict,
+            'Cold',
+            pos_len_array[~is_warm_mask],
+            bool_rec_matrix[~is_warm_mask],
+        )
+        self._append_group_metrics(
+            metric_dict,
+            'Warm',
+            pos_len_array[is_warm_mask],
+            bool_rec_matrix[is_warm_mask],
+        )
+
+    def _add_diversity_metrics(self, metric_dict, topk_index, eval_data):
+        item_num = eval_data.dataset.item_num
+        if item_num <= 0:
+            return
+
+        if self.pop_items is not None and self.pop_mask is None:
+            self.pop_mask = np.zeros(item_num, dtype=bool)
+            pop_indices = [int(item) for item in self.pop_items if 0 <= int(item) < item_num]
+            self.pop_mask[pop_indices] = True
+
+        for k in self.topk:
+            rec_items = topk_index[:, :k].reshape(-1).astype(np.int64)
+            rec_count = np.bincount(rec_items, minlength=item_num)
+            metric_dict['Coverage@{}'.format(k)] = round(np.count_nonzero(rec_count) / item_num, 4)
+
+            sorted_counts = np.sort(rec_count)
+            sum_counts = sorted_counts.sum()
+            if sum_counts > 0:
+                index = np.arange(1, item_num + 1)
+                gini = (2 * np.sum(index * sorted_counts)) / (item_num * sum_counts) - (item_num + 1) / item_num
+                metric_dict['Gini@{}'.format(k)] = round(gini, 4)
+            else:
+                metric_dict['Gini@{}'.format(k)] = 0.0
+
+            active_counts = [count for _, count in Counter(rec_items.tolist()).items()]
+            if active_counts:
+                metric_dict['Gini2@{}'.format(k)] = round(cal_gini(active_counts), 4)
+                metric_dict['Coverage2@{}'.format(k)] = round(len(active_counts) / item_num, 4)
+            else:
+                metric_dict['Gini2@{}'.format(k)] = 0.0
+                metric_dict['Coverage2@{}'.format(k)] = 0.0
+
+            if self.pop_mask is not None and rec_items.size > 0:
+                tail_pct = (~self.pop_mask[rec_items]).sum() / rec_items.size
+                metric_dict['Tail%@{}'.format(k)] = round(tail_pct, 4)
+
+    def _add_popularity_slice_metrics(self, metric_dict, pos_items, topk_index, eval_data):
+        if not PopularitySliceEvaluator.enabled(self.config):
+            return
+        train_dataset_id = id(eval_data.additional_dataset)
+        if self.pop_slice_evaluator is None or self.pop_slice_train_dataset_id != train_dataset_id:
+            self.pop_slice_evaluator = PopularitySliceEvaluator(self.config, eval_data)
+            self.pop_slice_train_dataset_id = train_dataset_id
+        self.pop_slice_evaluator.add_metrics(
+            metric_dict,
+            topk_index,
+            pos_items,
+            eval_data.get_eval_users(),
+            self.topk,
+        )
+
+    def _append_group_metrics(self, metric_dict, prefix, pos_len_list, bool_rec_matrix):
+        if len(pos_len_list) == 0:
+            return
+
+        result_list = self._calculate_metrics(np.asarray(pos_len_list), np.asarray(bool_rec_matrix))
+        for metric, value in zip(self.metrics, result_list):
+            metric_name = topk_metrics.get(metric, metric)
+            for k in self.topk:
+                metric_dict['{}_{}@{}'.format(prefix, metric_name, k)] = round(value[k - 1], 4)
 
     def _check_args(self):
         # Check metrics

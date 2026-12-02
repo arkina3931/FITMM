@@ -11,6 +11,7 @@ import torch
 import importlib
 import datetime
 import random
+import re
 
 
 def get_local_time():
@@ -32,13 +33,53 @@ def get_model(model_name):
     Returns:
         Recommender: model class
     """
-    model_file_name = model_name.lower()
-    module_path = '.'.join(['models', model_file_name])
-    if importlib.util.find_spec(module_path, __name__):
-        model_module = importlib.import_module(module_path, __name__)
+    def _camel_to_snake(name):
+        name = re.sub(r'(.)([A-Z][a-z]+)', r'\1_\2', name)
+        return re.sub(r'([a-z0-9])([A-Z])', r'\1_\2', name).lower()
 
-    model_class = getattr(model_module, model_name)
-    return model_class
+    module_candidates = []
+    for candidate in (model_name.lower(), _camel_to_snake(model_name)):
+        candidate = candidate.replace('-', '_')
+        if candidate not in module_candidates:
+            module_candidates.append(candidate)
+
+    import_errors = []
+    model_module = None
+    module_path = None
+    for module_file_name in module_candidates:
+        module_path = '.'.join(['models', module_file_name])
+        if importlib.util.find_spec(module_path, __name__) is None:
+            continue
+        try:
+            model_module = importlib.import_module(module_path, __name__)
+            break
+        except Exception as exc:
+            import_errors.append('{}: {}'.format(module_path, exc))
+
+    if model_module is None:
+        message = 'Cannot find model module for {}. Tried: {}'.format(
+            model_name,
+            ', '.join('models.{}'.format(candidate) for candidate in module_candidates),
+        )
+        if import_errors:
+            message += '. Import errors: {}'.format(' | '.join(import_errors))
+        raise ImportError(message)
+
+    class_candidates = []
+    for candidate in (model_name, model_name.upper(), model_name.lower(), _camel_to_snake(model_name).upper()):
+        if candidate not in class_candidates:
+            class_candidates.append(candidate)
+    for class_name in class_candidates:
+        if hasattr(model_module, class_name):
+            return getattr(model_module, class_name)
+
+    raise AttributeError(
+        'Cannot find model class {} in {}. Tried class names: {}'.format(
+            model_name,
+            module_path,
+            ', '.join(class_candidates),
+        )
+    )
 
 
 def get_trainer():

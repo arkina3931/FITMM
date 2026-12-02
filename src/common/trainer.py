@@ -13,10 +13,10 @@ from torch.nn.utils.clip_grad import clip_grad_norm_
 import numpy as np
 #import matplotlib.pyplot as plt
 
-from time import time
+from time import time, sleep
 from logging import getLogger
 
-from utils.utils import get_local_time, early_stopping, dict2str
+from utils.utils import early_stopping, dict2str
 from utils.topk_evaluator import TopKEvaluator
 
 
@@ -80,6 +80,8 @@ class Trainer(AbstractTrainer):
             self.weight_decay = eval(wd) if isinstance(wd, str) else wd
 
         self.req_training = config['req_training']
+        self.save_trained_model = self._as_bool(config['save_trained_model']) if 'save_trained_model' in config else False
+        self.saved_model_file = None
 
         self.start_epoch = 0
         self.cur_step = 0
@@ -108,6 +110,14 @@ class Trainer(AbstractTrainer):
         self.alpha1 = config['alpha1']
         self.alpha2 = config['alpha2']
         self.beta = config['beta']
+
+    @staticmethod
+    def _as_bool(value):
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            return value.strip().lower() in {'1', 'true', 'yes', 'y', 'on'}
+        return bool(value)
 
     def _build_optimizer(self):
         r"""Init the Optimizer
@@ -215,10 +225,104 @@ class Trainer(AbstractTrainer):
     def _generate_train_loss_output(self, epoch_idx, s_time, e_time, losses):
         train_loss_output = 'epoch %d training [time: %.2fs, ' % (epoch_idx, e_time - s_time)
         if isinstance(losses, tuple):
-            train_loss_output = ', '.join('train_loss%d: %.4f' % (idx + 1, loss) for idx, loss in enumerate(losses))
+            loss_names = getattr(self.model, 'loss_log_names', None)
+            if loss_names is not None and len(loss_names) == len(losses):
+                train_loss_output = ', '.join(
+                    '%s_loss: %.4f' % (name, loss) for name, loss in zip(loss_names, losses)
+                )
+            else:
+                train_loss_output = ', '.join('train_loss%d: %.4f' % (idx + 1, loss) for idx, loss in enumerate(losses))
         else:
             train_loss_output += 'train loss: %.4f' % losses
         return train_loss_output + ']'
+
+    def _checkpoint_path(self, epoch_idx):
+        checkpoint_dir = self.config['checkpoint_dir'] if 'checkpoint_dir' in self.config else 'saved'
+        if checkpoint_dir is None:
+            checkpoint_dir = 'saved'
+        os.makedirs(checkpoint_dir, exist_ok=True)
+        file_name = '{}-{}-best.pt'.format(
+            self.config['model'],
+            self.config['dataset'],
+        )
+        return os.path.join(checkpoint_dir, file_name)
+
+    def _is_better_checkpoint_score(self, valid_score, checkpoint_path):
+        if not os.path.isfile(checkpoint_path):
+            return True
+        try:
+            checkpoint = torch.load(checkpoint_path, map_location='cpu')
+            previous_score = float(checkpoint.get('valid_score'))
+        except Exception:
+            return True
+
+        valid_score = float(valid_score)
+        if self.valid_metric_bigger:
+            return valid_score > previous_score
+        return valid_score < previous_score
+
+    def _acquire_checkpoint_lock(self, checkpoint_path):
+        lock_path = '{}.lock'.format(checkpoint_path)
+        start_time = time()
+        while True:
+            try:
+                fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                try:
+                    os.write(fd, str(os.getpid()).encode('ascii'))
+                finally:
+                    os.close(fd)
+                return lock_path
+            except FileExistsError:
+                try:
+                    if time() - os.path.getmtime(lock_path) > 3600:
+                        os.remove(lock_path)
+                        continue
+                except OSError:
+                    pass
+                if time() - start_time > 600:
+                    raise TimeoutError('Timed out waiting for checkpoint lock: {}'.format(lock_path))
+                sleep(0.2)
+
+    def _release_checkpoint_lock(self, lock_path):
+        try:
+            os.remove(lock_path)
+        except FileNotFoundError:
+            pass
+
+    def _save_checkpoint(self, epoch_idx, valid_score, valid_result, test_result):
+        checkpoint_path = self._checkpoint_path(epoch_idx)
+        lock_path = self._acquire_checkpoint_lock(checkpoint_path)
+        try:
+            if not self._is_better_checkpoint_score(valid_score, checkpoint_path):
+                self.saved_model_file = checkpoint_path
+                self.logger.info(
+                    'Skip checkpoint save because global best is better: {} (epoch={}, valid_score={:.6f})'.format(
+                        checkpoint_path,
+                        epoch_idx,
+                        float(valid_score),
+                    )
+                )
+                return
+
+            payload = {
+                'model': self.config['model'],
+                'dataset': self.config['dataset'],
+                'epoch': int(epoch_idx),
+                'valid_metric': self.config['valid_metric'],
+                'valid_score': float(valid_score),
+                'valid_result': valid_result,
+                'test_result': test_result,
+                'state_dict': self.model.state_dict(),
+                'optimizer_state_dict': self.optimizer.state_dict(),
+                'config': dict(self.config.final_config_dict) if hasattr(self.config, 'final_config_dict') else None,
+            }
+            tmp_path = '{}.tmp{}'.format(checkpoint_path, os.getpid())
+            torch.save(payload, tmp_path)
+            os.replace(tmp_path, checkpoint_path)
+            self.saved_model_file = checkpoint_path
+            self.logger.info('Saved best model checkpoint to: {} (epoch={})'.format(checkpoint_path, epoch_idx))
+        finally:
+            self._release_checkpoint_lock(lock_path)
 
     def fit(self, train_data, valid_data=None, test_data=None, saved=False, verbose=True):
         r"""Train the model based on the train data and the valid data.
@@ -237,6 +341,8 @@ class Trainer(AbstractTrainer):
         for epoch_idx in range(self.start_epoch, self.epochs):
             # train
             training_start_time = time()
+            if hasattr(self.model, 'set_epoch'):
+                self.model.set_epoch(epoch_idx)
             self.model.pre_epoch_processing()
             train_loss, _ = self._train_epoch(train_data, epoch_idx)
             if torch.is_tensor(train_loss):
@@ -267,18 +373,20 @@ class Trainer(AbstractTrainer):
                 valid_score_output = "epoch %d evaluating [time: %.2fs, valid_score: %f]" % \
                                      (epoch_idx, valid_end_time - valid_start_time, valid_score)
                 valid_result_output = 'valid result: \n' + dict2str(valid_result)
-                # test
-                _, test_result = self._valid_epoch(test_data)
                 if verbose:
                     self.logger.info(valid_score_output)
                     self.logger.info(valid_result_output)
-                    self.logger.info('test result: \n' + dict2str(test_result))
                 if update_flag:
                     update_output = '██ ' + self.config['model'] + '--Best validation results updated!!!'
                     if verbose:
                         self.logger.info(update_output)
+                    test_result = self.evaluate(test_data, is_test=True, idx=epoch_idx)
+                    if verbose:
+                        self.logger.info('test result: \n' + dict2str(test_result))
                     self.best_valid_result = valid_result
                     self.best_test_upon_valid = test_result
+                    if saved and self.save_trained_model:
+                        self._save_checkpoint(epoch_idx, valid_score, valid_result, test_result)
 
                 if stop_flag:
                     stop_output = '+++++Finished training, best eval result in epoch %d' % \
@@ -296,17 +404,23 @@ class Trainer(AbstractTrainer):
             dict: eval result, key is the eval metric and value in the corresponding metric value
         """
         self.model.eval()
+        if hasattr(self.model, 'clear_eval_target_cache'):
+            self.model.clear_eval_target_cache()
 
         # batch full users
         batch_matrix_list = []
-        for batch_idx, batched_data in enumerate(eval_data):
-            # predict: interaction without item ids
-            scores = self.model.full_sort_predict(batched_data)
-            masked_items = batched_data[1]
-            # mask out pos items
-            scores[masked_items[0], masked_items[1]] = -1e10
-            # rank and get top-k
-            sc_vals, topk_index = torch.topk(scores, max(self.config['topk']), dim=-1)  # nusers x topk
-            batch_matrix_list.append(topk_index)
-        return self.evaluator.evaluate(batch_matrix_list, eval_data, is_test=is_test, idx=idx)
+        try:
+            for batch_idx, batched_data in enumerate(eval_data):
+                # predict: interaction without item ids
+                scores = self.model.full_sort_predict(batched_data)
+                masked_items = batched_data[1]
+                # mask out pos items
+                scores[masked_items[0], masked_items[1]] = -1e10
+                # rank and get top-k
+                sc_vals, topk_index = torch.topk(scores, max(self.config['topk']), dim=-1)  # nusers x topk
+                batch_matrix_list.append(topk_index)
+            return self.evaluator.evaluate(batch_matrix_list, eval_data, is_test=is_test, idx=idx)
+        finally:
+            if hasattr(self.model, 'clear_eval_target_cache'):
+                self.model.clear_eval_target_cache()
 

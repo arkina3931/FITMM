@@ -10,7 +10,8 @@ filter_out_cod_start_users: True
 is_multimodal_model: True
 
 checkpoint_dir: 'saved'
-save_recommended_topk: True
+save_trained_model: False
+save_recommended_topk: False
 recommend_topk: 'recommend_topk/'
 
 embedding_size: 64
@@ -39,10 +40,25 @@ field_separator: "\t"
 
 
 # evaluation settings
-metrics: ["Recall", "NDCG", "Precision", "MAP"]
-topk: [5, 10, 20, 50]
+metrics: ["Recall", "NDCG"]
+# metrics: ["Recall", "NDCG", "Precision", "MAP"]
+topk: [10, 20]
 valid_metric: Recall@20
 eval_batch_size: 4096
+
+pop_slice_eval: false
+pop_slice_ratios: [0.1, 0.2, 0.3, 0.4, 0.5]
+pop_slice_support_modes: ["sis", "hist_topl"]
+pop_slice_support_quantile: 0.3
+pop_slice_support_quantiles: [0.2, 0.3, 0.4]
+pop_slice_hist_top_l: 5
+pop_slice_mm_knn_k: 10
+pop_slice_wavelet_scales: [0.5, 1.0, 2.0]
+pop_slice_cheb_order: 5
+pop_slice_lambda_max: 2.0
+pop_slice_cache_policy: auto
+pop_slice_threshold_sample_size: 1000000
+pop_slice_threshold_seed: 2026
 
 #
 use_raw_features: False

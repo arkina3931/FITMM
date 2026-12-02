@@ -12,6 +12,35 @@ import torch
 from logging import getLogger
 
 
+PRISM_ABLATION_MODELS = {
+    "PRISM_WO_M1",
+    "PRISM_WO_M2",
+    "PRISM_WO_M3",
+    "PRISM_WO_M4",
+    "PRISM_WO_TEXT",
+    "PRISM_WO_IMAGE",
+}
+PRISM_FREQUENCY_AWARENESS_MODELS = {
+    "PRISM_WO_FREQ",
+    "PRISM_WO_LOW",
+    "PRISM_WO_MID",
+    "PRISM_WO_HIGH",
+    "PRISM_GLOBAL_GATE",
+    "PRISM_WO_IB",
+    "PRISM_FIXED_FREQ_MIX",
+}
+PRISM_SPECTRAL_MODELS = {
+    "PRISM_FREQ_DIFFUSION",
+    "PRISM_FREQ_PPR",
+    "PRISM_FREQ_BERNSTEIN",
+}
+PRISM_CONFIG_ALIASES = (
+    PRISM_ABLATION_MODELS
+    | PRISM_SPECTRAL_MODELS
+    | PRISM_FREQUENCY_AWARENESS_MODELS
+)
+
+
 class Config(object):
     """ Configurator module that load the defined parameters.
 
@@ -56,7 +85,7 @@ class Config(object):
         # load dataset config file yaml
         if config_dict is None:
             config_dict = {}
-        config_dict['model'] = model
+        config_dict['model'] = self._canonical_model_name(model)
         config_dict['dataset'] = dataset
         # model type
         self.final_config_dict = self._load_dataset_model_config(config_dict, mg)
@@ -64,6 +93,10 @@ class Config(object):
         self.final_config_dict.update(config_dict)
         self._set_default_parameters()
         self._init_device()
+
+    @staticmethod
+    def _canonical_model_name(model):
+        return model
 
     def _load_dataset_model_config(self, config_dict, mg):
         file_config_dict = dict()
@@ -73,7 +106,9 @@ class Config(object):
         cur_dir = os.path.join(cur_dir, 'configs')
         file_list.append(os.path.join(cur_dir, "overall.yaml"))
         file_list.append(os.path.join(cur_dir, "dataset", "{}.yaml".format(config_dict['dataset'])))
-        file_list.append(os.path.join(cur_dir, "model", "{}.yaml".format(config_dict['model'])))
+        model_name = str(config_dict['model'])
+        model_config_name = "PRISM" if model_name.upper() in PRISM_CONFIG_ALIASES else model_name
+        file_list.append(os.path.join(cur_dir, "model", "{}.yaml".format(model_config_name)))
         if mg:
             file_list.append(os.path.join(cur_dir, "mg.yaml"))
         hyper_parameters = []
@@ -110,11 +145,47 @@ class Config(object):
         if "seed" not in self.final_config_dict['hyper_parameters']:
             self.final_config_dict['hyper_parameters'] += ['seed']
 
+    @staticmethod
+    def _parse_gpu_ids(gpu_id):
+        if gpu_id is None:
+            return []
+        if isinstance(gpu_id, str):
+            pieces = [piece.strip() for piece in gpu_id.split(',') if piece.strip() != '']
+            return [int(piece) for piece in pieces]
+        if isinstance(gpu_id, (list, tuple)):
+            ids = []
+            for item in gpu_id:
+                ids.extend(Config._parse_gpu_ids(item))
+            return ids
+        return [int(gpu_id)]
+
     def _init_device(self):
         use_gpu = self.final_config_dict['use_gpu']
-        if use_gpu:
-            os.environ["CUDA_VISIBLE_DEVICES"] = str(self.final_config_dict['gpu_id'])
-        self.final_config_dict['device'] = torch.device("cuda" if torch.cuda.is_available() and use_gpu else "cpu")
+        gpu_ids = self._parse_gpu_ids(self.final_config_dict['gpu_id'])
+        self.final_config_dict['gpu_id_list'] = gpu_ids
+        gpu_id = gpu_ids[0] if len(gpu_ids) > 0 else None
+
+        if torch.cuda.is_available() and use_gpu:
+            if gpu_id is None:
+                device = torch.device("cuda")
+            else:
+                gpu_id = int(gpu_id)
+                visible_devices = torch.cuda.device_count()
+                if gpu_id < 0 or gpu_id >= visible_devices:
+                    raise ValueError(
+                        "gpu_id={} is invalid for {} visible CUDA device(s). "
+                        "If CUDA_VISIBLE_DEVICES is set externally, do not also pass a physical --gpu_id; "
+                        "either unset CUDA_VISIBLE_DEVICES or pass the logical visible index.".format(
+                            gpu_id,
+                            visible_devices,
+                        )
+                    )
+                device = torch.device("cuda:{}".format(gpu_id))
+            torch.cuda.set_device(device)
+            self.final_config_dict['gpu_id'] = gpu_id
+            self.final_config_dict['device'] = device
+        else:
+            self.final_config_dict['device'] = torch.device("cpu")
 
     def __setitem__(self, key, value):
         if not isinstance(key, str):

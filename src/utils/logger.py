@@ -24,7 +24,11 @@ def init_logger(config):
     if not os.path.exists(dir_name):
         os.makedirs(dir_name)
 
-    logfilename = '{}-{}-{}.log'.format(config['model'], config['dataset'], get_local_time())
+    log_suffix = config['log_suffix']
+    if log_suffix:
+        logfilename = '{}-{}-{}-{}.log'.format(config['model'], config['dataset'], log_suffix, get_local_time())
+    else:
+        logfilename = '{}-{}-{}.log'.format(config['model'], config['dataset'], get_local_time())
 
     logfilepath = os.path.join(LOGROOT, logfilename)
 
@@ -61,5 +65,4 @@ def init_logger(config):
         #handlers=[sh]
         handlers = [sh, fh]
     )
-
 

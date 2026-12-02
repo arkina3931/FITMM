@@ -12,4 +12,6 @@ learning_rate: 0.001
 
 cl_loss: [0.001,0.01,0.1]
 
+save_trained_model: True
+
 hyper_parameters: ["cl_loss"]

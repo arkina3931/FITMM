@@ -2,337 +2,453 @@
 import math
 import os
 import sys
+from typing import Optional, Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-if __package__ in (None, ''):
-    sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
+SRC_DIR = os.path.dirname(CURRENT_DIR)
+if SRC_DIR not in sys.path:
+    sys.path.append(SRC_DIR)
 
-from losses.flow_matching import flow_matching_mse_loss
+
+def _init_linear(module: nn.Module) -> None:
+    if isinstance(module, nn.Linear):
+        nn.init.xavier_uniform_(module.weight)
+        if module.bias is not None:
+            nn.init.zeros_(module.bias)
 
 
 class TimeEmbedding(nn.Module):
-    def __init__(self, time_dim):
+    def __init__(self, time_dim: int):
         super().__init__()
-        self.time_dim = int(time_dim)
+        self.time_dim = time_dim
         self.proj = nn.Sequential(
-            nn.Linear(self.time_dim, self.time_dim),
+            nn.Linear(time_dim, time_dim),
             nn.SiLU(),
-            nn.Linear(self.time_dim, self.time_dim),
+            nn.Linear(time_dim, time_dim),
         )
+        self.proj.apply(_init_linear)
 
-    def forward(self, t):
-        # t: [B, 1]
-        half_dim = max(self.time_dim // 2, 1)
-        freq_ids = torch.arange(half_dim, device=t.device, dtype=t.dtype)
-        scale = -math.log(10000.0) / max(half_dim - 1, 1)
-        freqs = torch.exp(freq_ids * scale).view(1, -1)
-        angles = t * freqs
-        emb = torch.cat([torch.sin(angles), torch.cos(angles)], dim=-1)
+    def forward(self, t: torch.Tensor) -> torch.Tensor:
+        if t.dim() == 1:
+            t = t.unsqueeze(-1)
+        half_dim = max(1, self.time_dim // 2)
+        freqs = torch.exp(
+            -math.log(10000.0)
+            * torch.arange(half_dim, device=t.device, dtype=t.dtype)
+            / max(half_dim - 1, 1)
+        )
+        args = t * freqs.view(1, -1)
+        emb = torch.cat([torch.sin(args), torch.cos(args)], dim=-1)
         if emb.size(-1) < self.time_dim:
             emb = F.pad(emb, (0, self.time_dim - emb.size(-1)))
         elif emb.size(-1) > self.time_dim:
-            emb = emb[:, :self.time_dim]
-        return self.proj(emb)  # [B, T]
+            emb = emb[:, : self.time_dim]
+        return self.proj(emb)
 
 
-class MLPExpert(nn.Module):
-    def __init__(self, input_dim, hidden_dim, output_dim, dropout=0.0):
+class ConditionEncoder(nn.Module):
+    def __init__(
+        self,
+        embedding_dim: int,
+        hidden_dim: int,
+        dropout: float = 0.0,
+        use_activity_cond: bool = True,
+        use_history_popularity_cond: bool = True,
+        detach_condition: bool = True,
+    ):
         super().__init__()
-        self.net = nn.Sequential(
+        self.embedding_dim = embedding_dim
+        self.use_activity_cond = use_activity_cond
+        self.use_history_popularity_cond = use_history_popularity_cond
+        self.detach_condition = detach_condition
+
+        input_dim = 2 * embedding_dim
+        if use_activity_cond:
+            input_dim += 1
+        if use_history_popularity_cond:
+            input_dim += 1
+
+        self.encoder = nn.Sequential(
             nn.Linear(input_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
             nn.SiLU(),
             nn.Dropout(dropout),
             nn.Linear(hidden_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
             nn.SiLU(),
-            nn.Dropout(dropout),
-            nn.Linear(hidden_dim, output_dim),
         )
+        self.encoder.apply(_init_linear)
 
-    def forward(self, flow_input):
-        # flow_input: [B, F]
-        return self.net(flow_input)  # [B, D]
+    def forward(
+        self,
+        user_base: torch.Tensor,
+        history_context: torch.Tensor,
+        user_activity: Optional[torch.Tensor] = None,
+        user_history_popularity: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        if self.detach_condition:
+            user_base = user_base.detach()
+            history_context = history_context.detach()
+            if user_activity is not None:
+                user_activity = user_activity.detach()
+            if user_history_popularity is not None:
+                user_history_popularity = user_history_popularity.detach()
 
-
-class MoERouter(nn.Module):
-    def __init__(self, input_dim, hidden_dim, num_experts, dropout=0.0):
-        super().__init__()
-        self.num_experts = int(num_experts)
-        self.router = nn.Sequential(
-            nn.Linear(input_dim, hidden_dim),
-            nn.SiLU(),
-            nn.Dropout(dropout),
-            nn.Linear(hidden_dim, self.num_experts),
-        )
-
-    def forward(self, flow_input):
-        # flow_input: [B, F]
-        logits = self.router(flow_input)  # [B, E]
-        gate = torch.softmax(logits, dim=-1)
-        return logits, gate
-
-
-class MLPVelocityNet(nn.Module):
-    def __init__(self, embed_dim, condition_dim, hidden_dim, time_dim, expert_dropout=0.0):
-        super().__init__()
-        self.embed_dim = int(embed_dim)
-        self.condition_dim = int(condition_dim)
-        self.hidden_dim = int(hidden_dim)
-        self.time_dim = int(time_dim)
-        self.time_embedding = TimeEmbedding(self.time_dim)
-        self.input_dim = self.embed_dim + self.time_dim + self.condition_dim
-        self.expert = MLPExpert(
-            input_dim=self.input_dim,
-            hidden_dim=self.hidden_dim,
-            output_dim=self.embed_dim,
-            dropout=expert_dropout,
-        )
-
-    def forward(self, z_t, t, cond):
-        # z_t: [B, D]
-        # t: [B, 1]
-        # cond: [B, C]
-        time_emb = self.time_embedding(t)  # [B, T]
-        flow_input = torch.cat([z_t, time_emb, cond], dim=-1)  # [B, D + T + C]
-        velocity = self.expert(flow_input)  # [B, D]
-        return velocity, None
+        pieces = [user_base, history_context]
+        if self.use_activity_cond:
+            if user_activity is None:
+                user_activity = torch.zeros(user_base.size(0), 1, device=user_base.device, dtype=user_base.dtype)
+            pieces.append(user_activity.to(device=user_base.device, dtype=user_base.dtype))
+        if self.use_history_popularity_cond:
+            if user_history_popularity is None:
+                user_history_popularity = torch.zeros(
+                    user_base.size(0), 1, device=user_base.device, dtype=user_base.dtype
+                )
+            pieces.append(user_history_popularity.to(device=user_base.device, dtype=user_base.dtype))
+        return self.encoder(torch.cat(pieces, dim=-1))
 
 
-class MoEVelocityNet(nn.Module):
+class VelocityField(nn.Module):
     def __init__(
         self,
-        embed_dim,
-        condition_dim,
-        hidden_dim,
-        time_dim,
-        num_experts=4,
-        router_hidden_dim=128,
-        router_dropout=0.0,
-        expert_dropout=0.0,
-        dense_moe=True,
+        embedding_dim: int,
+        hidden_dim: int,
+        time_dim: int,
+        num_layers: int = 2,
+        dropout: float = 0.0,
     ):
         super().__init__()
-        self.embed_dim = int(embed_dim)
-        self.condition_dim = int(condition_dim)
-        self.hidden_dim = int(hidden_dim)
-        self.time_dim = int(time_dim)
-        self.num_experts = int(num_experts)
-        self.dense_moe = bool(dense_moe)
-        self.time_embedding = TimeEmbedding(self.time_dim)
-        self.input_dim = self.embed_dim + self.time_dim + self.condition_dim
-        self.experts = nn.ModuleList([
-            MLPExpert(
-                input_dim=self.input_dim,
-                hidden_dim=self.hidden_dim,
-                output_dim=self.embed_dim,
-                dropout=expert_dropout,
-            )
-            for _ in range(self.num_experts)
-        ])
-        self.router = MoERouter(
-            input_dim=self.input_dim,
-            hidden_dim=router_hidden_dim,
-            num_experts=self.num_experts,
-            dropout=router_dropout,
-        )
+        layers = []
+        input_dim = embedding_dim + hidden_dim + time_dim
+        depth = max(1, int(num_layers))
+        for layer_idx in range(depth):
+            layers.append(nn.Linear(input_dim if layer_idx == 0 else hidden_dim, hidden_dim))
+            layers.append(nn.LayerNorm(hidden_dim))
+            layers.append(nn.SiLU())
+            if dropout > 0:
+                layers.append(nn.Dropout(dropout))
+        layers.append(nn.Linear(hidden_dim, embedding_dim))
+        self.net = nn.Sequential(*layers)
+        self.net.apply(_init_linear)
 
-    def forward(self, z_t, t, cond):
-        # z_t: [B, D]
-        # t: [B, 1]
-        # cond: [B, C]
-        time_emb = self.time_embedding(t)  # [B, T]
-        flow_input = torch.cat([z_t, time_emb, cond], dim=-1)  # [B, D + T + C]
-        expert_outputs = torch.stack([expert(flow_input) for expert in self.experts], dim=1)  # [B, E, D]
-        _, gate = self.router(flow_input)  # [B, E]
-        if not self.dense_moe:
-            top_idx = gate.argmax(dim=-1, keepdim=True)
-            hard_gate = torch.zeros_like(gate).scatter_(1, top_idx, 1.0)
-            gate = gate + (hard_gate - gate).detach()
-        velocity = torch.sum(gate.unsqueeze(-1) * expert_outputs, dim=1)  # [B, D]
-        return velocity, gate
+    def forward(self, state: torch.Tensor, time_emb: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
+        return self.net(torch.cat([state, time_emb, cond], dim=-1))
 
 
-class PrototypeFlow(nn.Module):
+class PositivePrototypeFlow(nn.Module):
     def __init__(
         self,
-        embed_dim,
-        condition_dim,
-        hidden_dim=128,
-        time_dim=32,
-        velocity_type='moe',
-        num_experts=4,
-        moe_router_hidden_dim=128,
-        moe_router_dropout=0.0,
-        expert_dropout=0.0,
-        dense_moe=True,
-        normalize_output=True,
+        embedding_dim: int,
+        hidden_dim: int = 128,
+        time_dim: int = 32,
+        num_layers: int = 2,
+        dropout: float = 0.0,
+        use_activity_cond: bool = True,
+        use_history_popularity_cond: bool = True,
+        normalize_output: bool = True,
+        detach_condition: bool = True,
     ):
         super().__init__()
-        self.embed_dim = int(embed_dim)
-        self.condition_dim = int(condition_dim)
-        self.hidden_dim = int(hidden_dim)
-        self.time_dim = int(time_dim)
-        self.velocity_type = str(velocity_type).lower()
-        self.num_experts = int(num_experts)
-        self.normalize_output = bool(normalize_output)
-        self.eps = 1e-12
+        self.embedding_dim = embedding_dim
+        self.normalize_output = normalize_output
+        self.condition_encoder = ConditionEncoder(
+            embedding_dim=embedding_dim,
+            hidden_dim=hidden_dim,
+            dropout=dropout,
+            use_activity_cond=use_activity_cond,
+            use_history_popularity_cond=use_history_popularity_cond,
+            detach_condition=detach_condition,
+        )
+        self.time_embedding = TimeEmbedding(time_dim)
+        self.velocity_field = VelocityField(
+            embedding_dim=embedding_dim,
+            hidden_dim=hidden_dim,
+            time_dim=time_dim,
+            num_layers=num_layers,
+            dropout=dropout,
+        )
 
-        if self.velocity_type == 'mlp':
-            self.velocity_net = MLPVelocityNet(
-                embed_dim=self.embed_dim,
-                condition_dim=self.condition_dim,
-                hidden_dim=self.hidden_dim,
-                time_dim=self.time_dim,
-                expert_dropout=expert_dropout,
-            )
-        elif self.velocity_type == 'moe':
-            self.velocity_net = MoEVelocityNet(
-                embed_dim=self.embed_dim,
-                condition_dim=self.condition_dim,
-                hidden_dim=self.hidden_dim,
-                time_dim=self.time_dim,
-                num_experts=self.num_experts,
-                router_hidden_dim=moe_router_hidden_dim,
-                router_dropout=moe_router_dropout,
-                expert_dropout=expert_dropout,
-                dense_moe=dense_moe,
-            )
+    def _resolve_context(
+        self,
+        history_context: Optional[torch.Tensor],
+        target_proto: Optional[torch.Tensor],
+        stream_user: torch.Tensor,
+        slot_embedding: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        if history_context is not None:
+            context = history_context
+        elif target_proto is not None:
+            context = target_proto
         else:
-            raise ValueError(f'Unsupported velocity_type: {self.velocity_type}')
+            context = torch.zeros_like(stream_user)
 
-    @staticmethod
-    def build_condition(
-        stream_repr,
-        user_out,
-        user_rep,
-        user_activity,
-        router_weights=None,
-        detach_condition=False,
+        if slot_embedding is not None:
+            slot_embedding = slot_embedding.to(device=context.device, dtype=context.dtype)
+            if context.dim() == 3:
+                batch_size, num_slots, _ = context.shape
+                if slot_embedding.dim() == 2:
+                    slot_embedding = slot_embedding.unsqueeze(0).expand(batch_size, num_slots, -1)
+                elif slot_embedding.dim() != 3:
+                    raise ValueError(f"slot_embedding must be [K,D] or [B,K,D], got {tuple(slot_embedding.shape)}")
+            elif context.dim() == 2:
+                if slot_embedding.dim() != 2 or slot_embedding.shape != context.shape:
+                    raise ValueError(
+                        "2D flow expects slot_embedding to have the same shape as context when provided"
+                    )
+            else:
+                raise ValueError(f"context must be 2D or 3D, got {tuple(context.shape)}")
+            context = context + slot_embedding
+        return context
+
+    def _flatten_inputs(
+        self,
+        stream_user: torch.Tensor,
+        t: torch.Tensor,
+        user_base: torch.Tensor,
+        context: torch.Tensor,
+        user_activity: Optional[torch.Tensor],
+        user_history_popularity: Optional[torch.Tensor],
     ):
-        # stream_repr: [B, D]
-        # user_out: [B, D]
-        # user_rep: [B, D]
-        # user_activity: [B, 1]
-        pieces = [stream_repr, user_out, user_rep]
-        if user_activity.dim() == 1:
-            user_activity = user_activity.unsqueeze(-1)
-        pieces.append(user_activity)
-        if router_weights is not None:
-            pieces.append(router_weights)
-        condition = torch.cat(pieces, dim=-1)
-        if detach_condition:
-            condition = condition.detach()
-        return condition  # [B, C]
+        if stream_user.dim() == 2:
+            if t.dim() == 1:
+                t = t.unsqueeze(-1)
+            return stream_user, t, user_base, context, user_activity, user_history_popularity, stream_user.shape
+        if stream_user.dim() != 3:
+            raise ValueError(f"stream_user must be [B,D] or [B,K,D], got {tuple(stream_user.shape)}")
+
+        batch_size, num_slots, dim = stream_user.shape
+        stream_flat = stream_user.reshape(batch_size * num_slots, dim)
+
+        if user_base.dim() == 2:
+            user_base_flat = user_base.unsqueeze(1).expand(batch_size, num_slots, dim).reshape(batch_size * num_slots, dim)
+        elif user_base.dim() == 3:
+            user_base_flat = user_base.reshape(batch_size * num_slots, dim)
+        else:
+            raise ValueError(f"user_base must be [B,D] or [B,K,D], got {tuple(user_base.shape)}")
+
+        if context.dim() == 2:
+            context_flat = context.unsqueeze(1).expand(batch_size, num_slots, dim).reshape(batch_size * num_slots, dim)
+        elif context.dim() == 3:
+            context_flat = context.reshape(batch_size * num_slots, dim)
+        else:
+            raise ValueError(f"context must be [B,D] or [B,K,D], got {tuple(context.shape)}")
+
+        if t.dim() == 1:
+            t = t.unsqueeze(-1)
+        if t.dim() == 2 and t.size(0) == batch_size:
+            t_flat = t.unsqueeze(1).expand(batch_size, num_slots, t.size(-1)).reshape(batch_size * num_slots, -1)
+        elif t.dim() == 2 and t.size(0) == batch_size * num_slots:
+            t_flat = t
+        elif t.dim() == 3:
+            t_flat = t.reshape(batch_size * num_slots, -1)
+        else:
+            raise ValueError(f"Cannot flatten time tensor with shape {tuple(t.shape)} for {tuple(stream_user.shape)}")
+
+        activity_flat = None
+        if user_activity is not None:
+            if user_activity.dim() == 2:
+                activity_flat = user_activity.unsqueeze(1).expand(
+                    batch_size, num_slots, user_activity.size(-1)
+                ).reshape(batch_size * num_slots, -1)
+            elif user_activity.dim() == 3:
+                activity_flat = user_activity.reshape(batch_size * num_slots, -1)
+            else:
+                raise ValueError(f"user_activity must be 2D or 3D, got {tuple(user_activity.shape)}")
+
+        history_pop_flat = None
+        if user_history_popularity is not None:
+            if user_history_popularity.dim() == 2:
+                history_pop_flat = user_history_popularity.unsqueeze(1).expand(
+                    batch_size, num_slots, user_history_popularity.size(-1)
+                ).reshape(batch_size * num_slots, -1)
+            elif user_history_popularity.dim() == 3:
+                history_pop_flat = user_history_popularity.reshape(batch_size * num_slots, -1)
+            else:
+                raise ValueError(
+                    f"user_history_popularity must be 2D or 3D, got {tuple(user_history_popularity.shape)}"
+                )
+
+        return stream_flat, t_flat, user_base_flat, context_flat, activity_flat, history_pop_flat, stream_user.shape
 
     @staticmethod
-    def flow_matching_loss(v_pred, v_target):
-        return flow_matching_mse_loss(v_pred, v_target)
+    def _restore_shape(x: torch.Tensor, original_shape: torch.Size) -> torch.Tensor:
+        if len(original_shape) == 2:
+            return x
+        return x.reshape(original_shape)
 
-    def _compute_moe_regularization(self, gate, ref_tensor):
-        zero = ref_tensor.new_zeros(())
-        if gate is None:
-            return zero, zero
-        entropy = -(gate * torch.log(gate + self.eps)).sum(dim=-1).mean()
-        entropy_loss = -entropy
-        expected = gate.new_full((gate.size(-1),), 1.0 / gate.size(-1))
-        mean_gate = gate.mean(dim=0)
-        balance_loss = torch.mean((mean_gate - expected) ** 2)
-        return entropy_loss, balance_loss
+    @staticmethod
+    def _restore_speed_shape(speed: torch.Tensor, original_shape: torch.Size) -> torch.Tensor:
+        if len(original_shape) == 2:
+            return speed.reshape(original_shape[0], 1)
+        return speed.reshape(original_shape[0], original_shape[1], 1)
 
-    def generate_one_step(self, x0, condition):
-        # x0: [B, D]
-        # condition: [B, C]
-        t0 = x0.new_zeros(x0.size(0), 1)
-        velocity, moe_gate = self.velocity_net(x0, t0, condition)
-        z_pos = x0 + velocity  # [B, D]
+    @staticmethod
+    def _flatten_speed(speed: Optional[torch.Tensor], stream_user: torch.Tensor, stream_flat: torch.Tensor) -> torch.Tensor:
+        if speed is None:
+            return torch.ones(stream_flat.size(0), 1, device=stream_flat.device, dtype=stream_flat.dtype)
+
+        speed = speed.to(device=stream_user.device, dtype=stream_user.dtype)
+        if stream_user.dim() == 2:
+            if speed.dim() == 1:
+                speed = speed.unsqueeze(-1)
+            if speed.dim() != 2 or speed.size(0) != stream_user.size(0):
+                raise ValueError(f"2D speed must be [B] or [B,1], got {tuple(speed.shape)}")
+            return speed.reshape(stream_flat.size(0), -1)[:, :1]
+
+        if stream_user.dim() != 3:
+            raise ValueError(f"stream_user must be [B,D] or [B,K,D], got {tuple(stream_user.shape)}")
+        batch_size, num_slots, _ = stream_user.shape
+        if speed.dim() == 2:
+            if speed.shape == (batch_size, num_slots):
+                speed = speed.unsqueeze(-1)
+            elif speed.shape == (batch_size, 1):
+                speed = speed.unsqueeze(1).expand(batch_size, num_slots, 1)
+            else:
+                raise ValueError(f"3D speed must be [B,K], [B,1], or [B,K,1], got {tuple(speed.shape)}")
+        elif speed.dim() == 3:
+            if speed.size(0) != batch_size or speed.size(1) != num_slots:
+                raise ValueError(f"3D speed must match [B,K,*], got {tuple(speed.shape)}")
+        else:
+            raise ValueError(f"speed must be 1D, 2D, or 3D, got {tuple(speed.shape)}")
+        return speed.reshape(stream_flat.size(0), -1)[:, :1]
+
+    def forward(
+        self,
+        stream_user: torch.Tensor,
+        t: torch.Tensor,
+        user_base: torch.Tensor,
+        history_context: Optional[torch.Tensor] = None,
+        target_proto: Optional[torch.Tensor] = None,
+        user_activity: Optional[torch.Tensor] = None,
+        user_history_popularity: Optional[torch.Tensor] = None,
+        slot_embedding: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        context = self._resolve_context(history_context, target_proto, stream_user, slot_embedding=slot_embedding)
+        stream_flat, t_flat, base_flat, context_flat, activity_flat, hist_pop_flat, original_shape = self._flatten_inputs(
+            stream_user,
+            t.to(device=stream_user.device, dtype=stream_user.dtype),
+            user_base,
+            context,
+            user_activity,
+            user_history_popularity,
+        )
+        cond = self.condition_encoder(base_flat, context_flat, activity_flat, hist_pop_flat)
+        time_emb = self.time_embedding(t_flat.to(device=stream_flat.device, dtype=stream_flat.dtype))
+        pred_velocity_flat = self.velocity_field(stream_flat, time_emb, cond)
+        generated_flat = stream_flat + (1.0 - t_flat) * pred_velocity_flat
+        if self.normalize_output:
+            generated_flat = F.normalize(generated_flat, dim=-1)
+        pred_velocity = self._restore_shape(pred_velocity_flat, original_shape)
+        generated_proto = self._restore_shape(generated_flat, original_shape)
+        return pred_velocity, generated_proto
+
+    def generate(
+        self,
+        stream_user: torch.Tensor,
+        user_base: torch.Tensor,
+        history_context: Optional[torch.Tensor] = None,
+        target_proto: Optional[torch.Tensor] = None,
+        user_activity: Optional[torch.Tensor] = None,
+        user_history_popularity: Optional[torch.Tensor] = None,
+        slot_embedding: Optional[torch.Tensor] = None,
+        speed: Optional[torch.Tensor] = None,
+        detach_velocity: bool = False,
+        return_speed: bool = False,
+    ) -> torch.Tensor:
+        if stream_user.dim() == 3:
+            t0 = torch.zeros(stream_user.size(0), stream_user.size(1), 1, device=stream_user.device, dtype=stream_user.dtype)
+        else:
+            t0 = torch.zeros(stream_user.size(0), 1, device=stream_user.device, dtype=stream_user.dtype)
+        context = self._resolve_context(history_context, target_proto, stream_user, slot_embedding=slot_embedding)
+        stream_flat, t_flat, base_flat, context_flat, activity_flat, hist_pop_flat, original_shape = self._flatten_inputs(
+            stream_user,
+            t0,
+            user_base,
+            context,
+            user_activity,
+            user_history_popularity,
+        )
+        cond = self.condition_encoder(base_flat, context_flat, activity_flat, hist_pop_flat)
+        time_emb = self.time_embedding(t_flat)
+        v0 = self.velocity_field(stream_flat, time_emb, cond)
+        eta_flat = self._flatten_speed(speed, stream_user, stream_flat)
+        v_generate = v0.detach() if detach_velocity else v0
+        z_pos = stream_flat + eta_flat * v_generate
         if self.normalize_output:
             z_pos = F.normalize(z_pos, dim=-1)
-        return {
-            'z_pos': z_pos,
-            'moe_gate': moe_gate,
-        }
-
-    def forward(self, x0, x1, condition):
-        # x0: [B, D]
-        # x1: [B, D]
-        # condition: [B, C]
-        batch_size = x0.size(0)
-        t = torch.rand(batch_size, 1, device=x0.device, dtype=x0.dtype)  # [B, 1]
-        z_t = (1.0 - t) * x0 + t * x1  # [B, D]
-        v_target = x1 - x0  # [B, D]
-        v_pred, moe_gate = self.velocity_net(z_t, t, condition)  # [B, D], [B, E] or None
-        flow_loss = self.flow_matching_loss(v_pred, v_target)
-        z_gen = self.generate_one_step(x0, condition)
-        moe_entropy_loss, moe_balance_loss = self._compute_moe_regularization(moe_gate, x0)
-        return {
-            'z_pos': z_gen['z_pos'],
-            'flow_loss': flow_loss,
-            'v_pred': v_pred,
-            'v_target': v_target,
-            'moe_gate': z_gen['moe_gate'],
-            'moe_entropy_loss': moe_entropy_loss,
-            'moe_balance_loss': moe_balance_loss,
-        }
+        z_pos = self._restore_shape(z_pos, original_shape)
+        if return_speed:
+            return z_pos, self._restore_speed_shape(eta_flat, original_shape)
+        return z_pos
 
 
-PositivePrototypeFlow = PrototypeFlow
-
-
-if __name__ == '__main__':
-    torch.manual_seed(2026)
-
-    batch_size = 5
-    embed_dim = 12
-    route_dim = 3
-    condition_dim = embed_dim * 3 + 1 + route_dim
-
-    x0 = torch.randn(batch_size, embed_dim)
-    x1 = torch.randn(batch_size, embed_dim)
-    stream_repr = torch.randn(batch_size, embed_dim)
-    user_out = torch.randn(batch_size, embed_dim)
-    user_rep = torch.randn(batch_size, embed_dim)
-    user_activity = torch.rand(batch_size, 1)
-    router_weights = torch.softmax(torch.randn(batch_size, route_dim), dim=-1)
-
-    condition = PrototypeFlow.build_condition(
-        stream_repr=stream_repr,
-        user_out=user_out,
-        user_rep=user_rep,
-        user_activity=user_activity,
-        router_weights=router_weights,
-        detach_condition=False,
+def _smoke_test():
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    flow = PositivePrototypeFlow(embedding_dim=8, hidden_dim=16, time_dim=8).to(device)
+    stream = torch.randn(4, 8, device=device)
+    base = torch.randn(4, 8, device=device)
+    target = torch.randn(4, 8, device=device)
+    activity = torch.rand(4, 1, device=device)
+    hist_pop = torch.rand(4, 1, device=device)
+    t = torch.rand(4, 1, device=device)
+    pred_v, generated = flow(stream, t, base, history_context=target, user_activity=activity, user_history_popularity=hist_pop)
+    generated_one_step = flow.generate(
+        stream_user=stream,
+        user_base=base,
+        history_context=target,
+        user_activity=activity,
+        user_history_popularity=hist_pop,
     )
+    assert pred_v.shape == stream.shape
+    assert generated.shape == stream.shape
+    assert generated_one_step.shape == stream.shape
+    assert torch.isfinite(pred_v).all()
+    assert torch.isfinite(generated_one_step).all()
+    slot_stream = torch.randn(4, 3, 8, device=device)
+    slot_target = torch.randn(4, 3, 8, device=device)
+    slot_emb = torch.randn(3, 8, device=device)
+    slot_t = torch.rand(4, 3, 1, device=device)
+    pred_slot, generated_slot = flow(
+        slot_stream,
+        slot_t,
+        base,
+        history_context=slot_target,
+        user_activity=activity,
+        user_history_popularity=hist_pop,
+        slot_embedding=slot_emb,
+    )
+    generated_slot_one_step = flow.generate(
+        stream_user=slot_stream,
+        user_base=base,
+        history_context=slot_target,
+        user_activity=activity,
+        user_history_popularity=hist_pop,
+        slot_embedding=slot_emb,
+    )
+    generated_fast, eta = flow.generate(
+        stream_user=stream,
+        user_base=base,
+        history_context=target,
+        user_activity=activity,
+        user_history_popularity=hist_pop,
+        speed=torch.full((4, 1), 0.5, device=device),
+        detach_velocity=True,
+        return_speed=True,
+    )
+    assert pred_slot.shape == slot_stream.shape
+    assert generated_slot.shape == slot_stream.shape
+    assert generated_slot_one_step.shape == slot_stream.shape
+    assert generated_fast.shape == stream.shape
+    assert eta.shape == (4, 1)
+    assert torch.allclose(eta, torch.full_like(eta, 0.5))
+    assert torch.isfinite(generated_slot_one_step).all()
+    assert torch.isfinite(generated_fast).all()
+    print("prototype_flow smoke test passed")
 
-    for velocity_type in ('mlp', 'moe'):
-        flow = PrototypeFlow(
-            embed_dim=embed_dim,
-            condition_dim=condition_dim,
-            hidden_dim=16,
-            time_dim=8,
-            velocity_type=velocity_type,
-            num_experts=4,
-            moe_router_hidden_dim=12,
-            moe_router_dropout=0.0,
-            expert_dropout=0.0,
-            dense_moe=True,
-            normalize_output=True,
-        )
-        outputs = flow(x0, x1, condition)
-        generated = flow.generate_one_step(x0, condition)
-        assert outputs['z_pos'].shape == (batch_size, embed_dim)
-        assert outputs['v_pred'].shape == (batch_size, embed_dim)
-        assert outputs['v_target'].shape == (batch_size, embed_dim)
-        assert outputs['flow_loss'].dim() == 0
-        assert outputs['moe_entropy_loss'].dim() == 0
-        assert outputs['moe_balance_loss'].dim() == 0
-        assert generated['z_pos'].shape == (batch_size, embed_dim)
-        if velocity_type == 'moe':
-            assert outputs['moe_gate'].shape == (batch_size, 4)
-            assert generated['moe_gate'].shape == (batch_size, 4)
-        else:
-            assert outputs['moe_gate'] is None
-            assert generated['moe_gate'] is None
 
-    print('PrototypeFlow smoke test passed for mlp and moe velocity fields.')
+if __name__ == "__main__":
+    _smoke_test()

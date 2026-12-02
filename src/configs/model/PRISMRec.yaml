@@ -1,0 +1,240 @@
+# ============================================================================
+# 1. 基础表征与优化器配置 (对齐 WaveRec_alpha 最优设定)
+# ============================================================================
+embedding_size: 64
+feat_embed_dim: 64
+
+learning_rate_scheduler: [0.96, 50]
+lambda_coeff: 0.9
+reg_weight: 1e-5
+dropout_rate: 0.0
+
+
+# ============================================================================
+# 2. WaveRec_alpha 多模态小波骨干与对比学习配置
+# ============================================================================
+n_ui_layers: 4
+n_layers: 1
+
+image_knn_k: 20
+text_knn_k: 15
+fusion_knn_k: 20
+
+MMWA: True
+MMWI: True
+MMCL: True
+use_lora: False
+
+mmwa_required: True
+mmwi_required: True
+mmwa_scale: 1.0
+mmwi_scale: 1.0
+mcl_scale: 0.1
+
+use_image_view: True
+use_text_view: True
+use_fusion_view: True
+
+side_scale: 1.0
+add_self_loop: False
+fusion_mode: orig
+
+cl_loss1: 0.01
+cl_loss2: 0.0003
+temperature: 0.3
+lambda_low: 1.0
+lambda_high: 0.1
+
+# ============================================================================
+# 3. WaveRec_alpha Top-K 候选集行为共现校准配置
+# ============================================================================
+candidate_topk: 200
+behavior_weight: 0.5
+behavior_topk: 1000
+behavior_min_cooccurrence: 2
+behavior_popularity_alpha: 0.25
+behavior_pop_weight: True
+behavior_shrinkage: 0.0
+behavior_clip: 3.0
+calibration_scale: raw
+exclude_history_candidates: True
+preserve_candidate_set: True
+
+# ============================================================================
+# 4. PRISM 频域信息瓶颈门控融合配置 (Task-Aware Frequency Fusion)
+# ============================================================================
+num_freq_bands: 3
+ib_direction: "Pos"
+ib_alpha: 1.0
+ib_mu: 1.0
+ib_phi_plus: 0.0
+ib_weight: 0.001
+prism_ib_fusion_scale: 0.1
+
+# ============================================================================
+# 5. PRISM 正样本原型流与多槽位小众兴趣路由配置
+# ============================================================================
+prism_flow_hidden_dim: 128
+prism_flow_time_dim: 32
+prism_flow_num_layers: 2
+prism_flow_dropout: 0.0
+prism_flow_match_weight: 0.005
+prism_flow_align_start_epoch: 5
+prism_proto_align_weight: 0.005
+
+prism_detach_positive_target: True
+prism_detach_flow_condition: True
+prism_use_activity_cond: True
+prism_use_history_popularity_cond: True
+prism_proto_normalize: True
+prism_eval_item_chunk_size: 4096
+
+prism_niche_num_slots: 1
+prism_niche_gate_hidden_dim: 128
+prism_niche_gate_dropout: 0.0
+prism_niche_gate_activation: "softmax"
+prism_niche_gate_temperature: 1.0
+
+prism_slot_assign_temperature: 0.2
+prism_slot_target_eps: 1e-8
+prism_detach_slot_target: True
+prism_slot_flow_weight: 0.005
+prism_slot_align_weight: 0.005
+prism_slot_div_weight: 0.001
+prism_slot_div_margin: 0.3
+prism_slot_target_max_history_len: 100
+
+# ============================================================================
+# 6. PRISM 自适应难负例排序损失配置 (Stage 4 Adaptive BPR Ranking)
+# ============================================================================
+prism_loss_type: "bpr"
+prism_enable_stage4_loss: True
+prism_stage4_mode: "proto_scope_margin"
+prism_stage4_start_epoch: 10
+prism_stage4_metric_only_epochs: 5
+prism_stage4_tau_support: 0.1
+prism_stage4_tau_hard: 0.1
+prism_stage4_hard_margin: 0.0
+prism_stage4_enable_weight: True
+prism_stage4_enable_margin: True
+prism_stage4_margin_max: 0.08
+prism_stage4_weight_alpha: 0.2
+prism_stage4_weight_max: 1.5
+prism_stage4_pop_alpha: 0.2
+prism_stage4_detach_support: True
+prism_stage4_detach_risk: True
+prism_stage4_use_soft_negative_label: False
+prism_stage4_soft_negative_max: 0.1
+
+# ============================================================================
+# 7. PRISM 流速度控制器与目标去噪配置 (Stage 5 & Stage 6)
+# ============================================================================
+prism_enable_speed_control: True
+prism_speed_learnable: True
+prism_learn_pop_speed: True
+prism_learn_niche_speed: True
+prism_pop_speed_min: 0.2
+prism_pop_speed_max: 1.0
+prism_niche_speed_min: 0.05
+prism_niche_speed_max: 1.0
+prism_pop_speed_prior: 0.9
+prism_niche_speed_prior: 0.7
+prism_pop_fixed_speed: 1.0
+prism_niche_fixed_speed: 1.0
+prism_speed_hidden_dim: 64
+prism_speed_dropout: 0.0
+prism_speed_anchor_weight: 0.0005
+prism_niche_low_conf_speed_weight: 0.0005
+prism_speed_start_epoch: 10
+prism_niche_speed_start_epoch: 15
+prism_speed_detach_velocity: True
+prism_speed_joint_start_epoch: 999999
+
+prism_rf_norm_control: True
+prism_flow_loss_type: "cosine"
+prism_velocity_clamp: 5.0
+prism_enable_target_denoising: True
+prism_target_noise_std: 0.03
+prism_target_denoise_weight: 0.001
+prism_target_noise_start_epoch: 5
+
+
+
+
+
+# prism_proto_score_weight: [0.0, 0.01, 0.02, 0.05, 0.1, 0.2]
+# prism_stage4_support_threshold: [0.1, 0.3, 0.5, 0.7, 0.9]
+# freq_align_weight:  [0.0, 0.01, 0.05, 0.1, 0.2]
+# learning_rate: [5e-5, 1e-4, 5e-4, 1e-3, 5e-3]
+# seed: [999, 42, 2024, 2025, 2026]
+seed: [999]
+
+############################################################
+
+# prism_proto_score_weight: 0.01
+# prism_stage4_support_threshold: 0.7
+# freq_align_weight:  0.05
+# learning_rate: 1e-3
+
+############################################################
+
+# prism_proto_score_weight: 0.02
+# prism_stage4_support_threshold: 0.3
+# freq_align_weight: 0.05
+# learning_rate: 1e-3
+
+############################################################
+
+prism_proto_score_weight: 0.01
+prism_stage4_support_threshold: 0.9
+freq_align_weight: 0.01
+learning_rate: 5e-4
+
+############################################################
+
+# prism_proto_score_weight: 0.05
+# prism_stage4_support_threshold: [0.1, 0.3, 0.5, 0.7, 0.9]
+# freq_align_weight: 0.01
+# learning_rate: 5e-4
+# hyper_parameters: ["prism_stage4_support_threshold"]
+
+############################################################
+
+
+
+
+
+# ====================================================================
+# 实验 1：w/o MWF (移除多模态小波分解与频域门控融合) Multimodal Wavelet Fusion
+# ====================================================================
+# MMWA: False
+# mmwa_required: False
+# MMWI: False
+# mmwi_required: False
+# MMCL: False
+# freq_align_weight: 0.0
+# cl_loss2: 0.0
+# ib_weight: 0.0
+# prism_ib_fusion_scale: 0.0
+
+# ====================================================================
+# 实验 2：w/o MPF (移除多槽位生成式正样本原型流) Multi-slot Prototype Flow
+# ====================================================================
+# prism_proto_score_weight: 0.0
+# prism_flow_match_weight: 0.0
+# prism_slot_flow_weight: 0.0
+# prism_proto_align_weight: 0.0
+# prism_slot_align_weight: 0.0
+# prism_slot_div_weight: 0.0
+# prism_enable_speed_control: False
+# prism_speed_anchor_weight: 0.0
+# prism_niche_low_conf_speed_weight: 0.0
+# prism_enable_target_denoising: False
+# prism_target_denoise_weight: 0.0
+# prism_enable_stage4_loss: False
+
+# ====================================================================
+# 实验 3：w/o ARC (移除自适应难负例排序与 Top-K 行为校准) Adaptive Ranking Calibration
+# ====================================================================
+prism_enable_stage4_loss: False
+behavior_weight: 0.0

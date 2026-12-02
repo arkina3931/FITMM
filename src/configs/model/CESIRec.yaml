@@ -1,0 +1,36 @@
+# Independent counterfactual environment-invariant spectral recommender.
+embedding_size: 64
+learning_rate: 0.001
+cesi_environment_mode: true
+cesi_num_environments: 3
+cesi_knn_k: 10
+cesi_knn_chunk_size: 512
+cesi_content_graph_weight: 0.1
+cesi_heat_scales: [1.0, 2.0]
+cesi_cheb_order: 5
+cesi_lambda_max: 2.0
+cesi_mask_temperature: 1.0
+cesi_attack_radius: 0.3
+cesi_attack_steps: 2
+cesi_attack_step_size: 0.1
+cesi_cf_weight: 0.5
+cesi_dro_temperature: 0.2
+cesi_spec_weight: 0.1
+cesi_adv_weight: 0.01
+cesi_env_weight: 0.05
+cesi_dep_weight: 0.001
+cesi_var_weight: 0.001
+cesi_var_target: 0.1
+cesi_reg_weight: 0.0001
+cesi_warmup_epochs: 5
+cesi_ramp_epochs: 10
+cesi_anchor_max_per_type: 128
+cesi_anchor_min_per_type: 32
+cesi_strict_anchors: true
+cesi_cache_graphs: true
+cesi_loss_type: bpr
+cesi_train_catalog_only: false
+use_full_sampling: false
+use_neg_sampling: true
+use_neighborhood_loss: false
+hyper_parameters: [learning_rate]

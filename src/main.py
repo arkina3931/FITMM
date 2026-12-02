@@ -18,9 +18,9 @@ if __name__ == '__main__':
     parser.add_argument(
         '--gpu_id',
         '--gpuid',
-        type=int,
-        default=0,
-        help='physical GPU id to use when use_gpu=True'
+        type=str,
+        default='0',
+        help='physical GPU id to use when use_gpu=True; use comma-separated ids like 0,1 for multi-GPU hyper search'
     )
     parser.add_argument(
         '--ablation_variant',
@@ -29,14 +29,11 @@ if __name__ == '__main__':
         help='FITMM ablation variant, e.g. full / wo_freq / wo_item_graph'
     )
 
-    config_dict = {
-        'gpu_id': None,
-        'ablation_variant': 'full',
-    }
-
     args, _ = parser.parse_known_args()
-    config_dict['gpu_id'] = args.gpu_id
-    config_dict['ablation_variant'] = args.ablation_variant
+    config_dict = {
+        'gpu_id': args.gpu_id,
+        'ablation_variant': args.ablation_variant,
+    }
 
     from utils.quick_start import quick_start
 

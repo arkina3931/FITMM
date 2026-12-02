@@ -1,0 +1,51 @@
+embedding_size: 64
+feat_embed_dim: 64
+
+n_mm_layers: 1
+num_layers: 2
+knn_k: 10
+mm_image_weight: 0.1
+num_freq_bands: 3
+ib_direction: "Pos"
+ib_alpha: 1.0
+ib_mu: 1.0
+ib_phi_plus: 0.0
+aggr_mode: "add"
+
+reg_weight: 0.001
+ib_weight: 1.0
+fitmm_loss_type: "pairwise_bce"
+
+prism_wavelet_scales: [0.5, 1.0, 2.0]
+prism_wavelet_cheb_order: 5
+# prism_wavelet_scales:
+#   - [0.25, 1.0, 2.0]
+#   - [0.5, 1.0, 2.0]
+#   - [1.0, 2.0, 4.0]
+# prism_wavelet_cheb_order: [3, 5, 7]
+
+prism_wavelet_lambda_max: 2.0
+prism_wavelet_num_bands: 3
+
+
+
+
+# baby
+learning_rate: 5e-05
+prism_niche_num_slots: 6
+prism_niche_gate_temperature: 1.0
+prism_stage4_support_threshold: 0.1
+
+# sports
+# learning_rate: 5e-05
+# prism_niche_num_slots: 6
+# prism_niche_gate_temperature: 1.0
+# prism_stage4_support_threshold: 0.7
+
+# clothing
+# learning_rate: 1e-4
+# prism_niche_num_slots: 4
+# prism_niche_gate_temperature: 0.3
+# prism_stage4_support_threshold: 0.5
+
+# hyper_parameters: ["prism_wavelet_scales", "prism_wavelet_cheb_order"]

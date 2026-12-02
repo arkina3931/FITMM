@@ -15,8 +15,6 @@
 
 GPU_ID=${1:-1}
 
-export CUDA_VISIBLE_DEVICES=${GPU_ID}
-
 source activate mmrec
 
 torchrun --nproc_per_node=1 main.py -m FITMM -d baby --gpu_id "${GPU_ID}"
