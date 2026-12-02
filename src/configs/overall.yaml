@@ -9,8 +9,7 @@ inter_splitting_label: 'x_label'
 filter_out_cod_start_users: True
 is_multimodal_model: True
 
-checkpoint_dir: 'saved'
-save_recommended_topk: True
+save_recommended_topk: False
 recommend_topk: 'recommend_topk/'
 
 embedding_size: 64

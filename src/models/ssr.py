@@ -57,8 +57,6 @@ class SSR(GeneralRecommender):
         self.drop_rate = 0.1
         self.v_rep = None
         self.t_rep = None
-        self.v_preference = None
-        self.t_preference = None
         self.dim_latent = 64
         self.dim_feat = 128
         self.MLP_v = nn.Linear(self.dim_latent, self.dim_latent, bias=False)
@@ -185,6 +183,10 @@ class SSR(GeneralRecommender):
         self.id_gcn = GCN(self.dataset, batch_size, num_user, num_item, dim_x, self.aggr_mode,
                              num_layer=self.num_layer, has_id=has_id, dropout=self.drop_rate, dim_latent=None,
                              device=self.device, features=self.item_id_embedding.weight)
+        # Keep the preference parameter aliases in the state dict before the first forward.
+        self.id_preference = self.id_gcn.preference
+        self.v_preference = self.v_gcn.preference if self.v_feat is not None else None
+        self.t_preference = self.t_gcn.preference if self.t_feat is not None else None
 
         self.user_graph = User_Graph_sample(num_user, 'add', self.dim_latent)
 
@@ -1195,8 +1197,7 @@ class SpectralGraphSignalProcessor(nn.Module):
         self.fixed_borders = True   #bool(config.get("fixed_borders", True))
 
         # register these before training
-        self.wavelet_basis = None   # (N, K)
-        self.evals = None
+        self.register_buffer("evals", None)
         self.K = None
         self.borders = None
 
@@ -1398,6 +1399,7 @@ class SpectralGraphSignalProcessor(nn.Module):
         Saves fp16 evecs to reduce disk size, Converts to fp32 during multiplication for stability.
         """
         if getattr(self, "wavelet_basis", None) is not None and getattr(self, "evals", None) is not None:
+            self.K = self.wavelet_basis.size(1)
             self._basis_ready = True
             return
 

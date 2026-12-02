@@ -3,7 +3,11 @@ __pycache__/
 *.py[cod]
 *$py.class
 
-/data/baby/
+/data
+/raw_dl
+/raw_extract
+/work
+/uv.lock
 
 # C extensions
 *.so

@@ -83,11 +83,13 @@ class Trainer(AbstractTrainer):
 
         self.start_epoch = 0
         self.cur_step = 0
+        self.best_epoch = None
 
         tmp_dd = {}
         for j, k in list(itertools.product(config['metrics'], config['topk'])):
             tmp_dd[f'{j.lower()}@{k}'] = 0.0
-        self.best_valid_score = -1
+        self.best_valid_score = float('-inf') if self.valid_metric_bigger else float('inf')
+        self.best_checkpoint = None
         self.best_valid_result = tmp_dd
         self.best_test_upon_valid = tmp_dd
         self.train_loss_dict = dict()
@@ -220,6 +222,29 @@ class Trainer(AbstractTrainer):
             train_loss_output += 'train loss: %.4f' % losses
         return train_loss_output + ']'
 
+    def _capture_checkpoint(self):
+        weights = {k: v.detach().to('cpu', copy=True) for k, v in self.model.state_dict().items()}
+        # Several graph models score from these unregistered, last-forward embeddings.
+        embeddings = {k: v.detach().to('cpu', copy=True) for k, v in vars(self.model).items()
+                      if k in ('result', 'result_embed', 'all_users', 'all_items') and torch.is_tensor(v)}
+        return weights, embeddings
+
+    def evaluate_best(self, test_data, checkpoint, verbose=True):
+        weights, embeddings = checkpoint
+        # PyTorch omits registered None buffers until the first forward materializes them.
+        for prefix, module in self.model.named_modules():
+            for name, value in module._buffers.items():
+                key = f'{prefix}.{name}' if prefix else name
+                if value is None and name not in module._non_persistent_buffers_set and key in weights:
+                    setattr(module, name, torch.empty_like(weights[key], device=self.device))
+        self.model.load_state_dict(weights)
+        for key, tensor in embeddings.items():
+            setattr(self.model, key, tensor.to(self.device))
+        self.best_test_upon_valid = self.evaluate(test_data, is_test=True)
+        if verbose:
+            self.logger.info('final test (on best valid checkpoint):\n%s', dict2str(self.best_test_upon_valid))
+        return self.best_test_upon_valid
+
     def fit(self, train_data, valid_data=None, test_data=None, saved=False, verbose=True):
         r"""Train the model based on the train data and the valid data.
 
@@ -228,11 +253,11 @@ class Trainer(AbstractTrainer):
             valid_data (DataLoader, optional): the valid data, default: None.
                                                If it's None, the early_stopping is invalid.
             test_data (DataLoader, optional): None
+            saved (bool, optional): deprecated compatibility argument. Checkpoints stay in memory.
             verbose (bool, optional): whether to write training and evaluation information to logger, default: True
-            saved (bool, optional): whether to save the model parameters, default: True
 
         Returns:
-             (float, dict): best valid score and best valid result. If valid_data is None, it returns (-1, None)
+             Best validation score, validation metrics, and final test metrics.
         """
         for epoch_idx in range(self.start_epoch, self.epochs):
             # train
@@ -256,8 +281,7 @@ class Trainer(AbstractTrainer):
                 if post_info is not None:
                     self.logger.info(post_info)
 
-            # eval: To ensure the test result is the best model under validation data, set self.eval_step == 1
-            if (epoch_idx + 1) % self.eval_step == 0:
+            if valid_data is not None and (epoch_idx + 1) % self.eval_step == 0:
                 valid_start_time = time()
                 valid_score, valid_result = self._valid_epoch(valid_data)
                 self.best_valid_score, self.cur_step, stop_flag, update_flag = early_stopping(
@@ -267,25 +291,24 @@ class Trainer(AbstractTrainer):
                 valid_score_output = "epoch %d evaluating [time: %.2fs, valid_score: %f]" % \
                                      (epoch_idx, valid_end_time - valid_start_time, valid_score)
                 valid_result_output = 'valid result: \n' + dict2str(valid_result)
-                # test
-                _, test_result = self._valid_epoch(test_data)
                 if verbose:
                     self.logger.info(valid_score_output)
                     self.logger.info(valid_result_output)
-                    self.logger.info('test result: \n' + dict2str(test_result))
                 if update_flag:
                     update_output = '██ ' + self.config['model'] + '--Best validation results updated!!!'
                     if verbose:
                         self.logger.info(update_output)
                     self.best_valid_result = valid_result
-                    self.best_test_upon_valid = test_result
+                    self.best_epoch = epoch_idx
+                    self.best_checkpoint = self._capture_checkpoint()
 
                 if stop_flag:
-                    stop_output = '+++++Finished training, best eval result in epoch %d' % \
-                                  (epoch_idx - self.cur_step * self.eval_step)
+                    stop_output = '+++++Finished training, best eval result in epoch %s' % self.best_epoch
                     if verbose:
                         self.logger.info(stop_output)
                     break
+        if test_data is not None and self.best_checkpoint is not None:
+            self.evaluate_best(test_data, self.best_checkpoint, verbose)
         return self.best_valid_score, self.best_valid_result, self.best_test_upon_valid
 
 
@@ -296,6 +319,8 @@ class Trainer(AbstractTrainer):
             dict: eval result, key is the eval metric and value in the corresponding metric value
         """
         self.model.eval()
+        if hasattr(self.model, 'clear_eval_target_cache'):
+            self.model.clear_eval_target_cache()
 
         # batch full users
         batch_matrix_list = []

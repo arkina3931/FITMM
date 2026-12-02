@@ -14,7 +14,6 @@ from utils.configurator import Config
 from utils.utils import init_seed, get_model, get_trainer, dict2str
 import platform
 import os
-import torch
 
 
 def _resolve_model_name(config):
@@ -26,6 +25,7 @@ def _resolve_model_name(config):
 
 
 def quick_start(model, dataset, config_dict, save_model=True, mg=False):
+    """Run training. The deprecated save_model argument is accepted for compatibility."""
     # merge config dict
     config = Config(model, dataset, config_dict, mg)
     init_logger(config)
@@ -52,10 +52,9 @@ def quick_start(model, dataset, config_dict, save_model=True, mg=False):
         EvalDataLoader(config, test_dataset, additional_dataset=train_dataset, batch_size=config['eval_batch_size']))
 
     ############ Dataset loadded, run model
-    hyper_ret = []
-    val_metric = config['valid_metric'].lower()
-    best_test_value = 0.0
-    idx = best_test_idx = 0
+    best_params = None
+    best_score = None
+    best_checkpoint = None
 
     logger.info('\n\n=================================\n\n')
 
@@ -68,14 +67,14 @@ def quick_start(model, dataset, config_dict, save_model=True, mg=False):
     # combinations
     combinators = list(product(*hyper_ls))
     total_loops = len(combinators)
-    for hyper_tuple in combinators:
+    for idx, hyper_tuple in enumerate(combinators, 1):
         # random seed reset
         for j, k in zip(config['hyper_parameters'], hyper_tuple):
             config[j] = k
         init_seed(config['seed'])
 
         logger.info('========={}/{}: Parameters:{}={}======='.format(
-            idx+1, total_loops, config['hyper_parameters'], hyper_tuple))
+            idx, total_loops, config['hyper_parameters'], hyper_tuple))
 
         # set random state of dataloader
         train_data.pretrain_setup()
@@ -93,33 +92,28 @@ def quick_start(model, dataset, config_dict, save_model=True, mg=False):
 
         # trainer loading and initialization
         trainer = get_trainer()(config, model, mg)
-        # debug
-        # model training
-        best_valid_score, best_valid_result, best_test_upon_valid = trainer.fit(train_data, valid_data=valid_data, test_data=test_data, saved=save_model)
-        #########
-        hyper_ret.append((hyper_tuple, best_valid_result, best_test_upon_valid))
+        score, valid_result, _ = trainer.fit(train_data, valid_data=valid_data)
+        logger.info('Parameters: %s=%s, best valid: %s', config['hyper_parameters'], hyper_tuple,
+                    dict2str(valid_result))
+        if trainer.best_checkpoint is not None and (
+            best_score is None or (score > best_score if config['valid_metric_bigger'] else score < best_score)
+        ):
+            best_params, best_score = hyper_tuple, score
+            best_checkpoint = trainer.best_checkpoint
+            best_valid_result = valid_result
+        if idx < total_loops or hyper_tuple != best_params:
+            del trainer, model
 
-        # save best test
-        if best_test_upon_valid[val_metric] > best_test_value:
-            best_test_value = best_test_upon_valid[val_metric]
-            best_test_idx = idx
-
-        idx += 1
-
-        logger.info('best valid result: {}'.format(dict2str(best_valid_result)))
-        logger.info('test result: {}'.format(dict2str(best_test_upon_valid)))
-        logger.info('████Current BEST████:\nParameters: {}={},\n'
-                    'Valid: {},\nTest: {}\n\n\n'.format(config['hyper_parameters'],
-            hyper_ret[best_test_idx][0], dict2str(hyper_ret[best_test_idx][1]), dict2str(hyper_ret[best_test_idx][2])))
-
-    # log info
-    logger.info('\n============All Over=====================')
-    for (p, k, v) in hyper_ret:
-        logger.info('Parameters: {}={},\n best valid: {},\n best test: {}'.format(config['hyper_parameters'],
-                                                                                  p, dict2str(k), dict2str(v)))
-
-    logger.info('\n\n█████████████ BEST ████████████████')
-    logger.info('\tParameters: {}={},\nValid: {},\nTest: {}\n\n'.format(config['hyper_parameters'],
-                                                                   hyper_ret[best_test_idx][0],
-                                                                   dict2str(hyper_ret[best_test_idx][1]),
-                                                                   dict2str(hyper_ret[best_test_idx][2])))
+    if best_checkpoint is None:
+        raise RuntimeError('No validation checkpoint available for final test')
+    if hyper_tuple != best_params:
+        for key, value in zip(config['hyper_parameters'], best_params):
+            config[key] = value
+        init_seed(config['seed'])
+        train_data.pretrain_setup()
+        model = get_model(_resolve_model_name(config))(config, train_data).to(config['device'])
+        trainer = get_trainer()(config, model, mg)
+    logger.info('Best validation configuration: %s=%s, valid: %s',
+                config['hyper_parameters'], best_params, dict2str(best_valid_result))
+    final_test = trainer.evaluate_best(test_data, best_checkpoint)
+    return best_score, best_valid_result, final_test
