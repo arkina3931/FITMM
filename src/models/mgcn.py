@@ -9,6 +9,7 @@ Reference:
 """
 
 import os
+from tempfile import TemporaryDirectory
 import numpy as np
 import scipy.sparse as sp
 import torch
@@ -16,7 +17,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from common.abstract_recommender import GeneralRecommender
-from utils.utils import build_sim, compute_normalized_laplacian, build_knn_neighbourhood, build_knn_normalized_graph
 
 
 class MGCN(GeneralRecommender):
@@ -49,24 +49,11 @@ class MGCN(GeneralRecommender):
 
         if self.v_feat is not None:
             self.image_embedding = nn.Embedding.from_pretrained(self.v_feat, freeze=False)
-            if os.path.exists(image_adj_file):
-                image_adj = torch.load(image_adj_file)
-            else:
-                image_adj = build_sim(self.image_embedding.weight.detach())
-                image_adj = build_knn_normalized_graph(image_adj, topk=self.knn_k, is_sparse=self.sparse,
-                                                       norm_type='sym')
-                torch.save(image_adj, image_adj_file)
-            self.image_original_adj = image_adj.cuda()
+            self.image_original_adj = self.load_item_adj(image_adj_file, self.image_embedding.weight)
 
         if self.t_feat is not None:
             self.text_embedding = nn.Embedding.from_pretrained(self.t_feat, freeze=False)
-            if os.path.exists(text_adj_file):
-                text_adj = torch.load(text_adj_file)
-            else:
-                text_adj = build_sim(self.text_embedding.weight.detach())
-                text_adj = build_knn_normalized_graph(text_adj, topk=self.knn_k, is_sparse=self.sparse, norm_type='sym')
-                torch.save(text_adj, text_adj_file)
-            self.text_original_adj = text_adj.cuda()
+            self.text_original_adj = self.load_item_adj(text_adj_file, self.text_embedding.weight)
 
         if self.v_feat is not None:
             self.image_trs = nn.Linear(self.v_feat.shape[1], self.embedding_dim)
@@ -107,33 +94,37 @@ class MGCN(GeneralRecommender):
         pass
 
     def get_adj_mat(self):
-        adj_mat = sp.dok_matrix((self.n_users + self.n_items, self.n_users + self.n_items), dtype=np.float32)
-        adj_mat = adj_mat.tolil()
-        R = self.interaction_matrix.tolil()
+        interactions = self.interaction_matrix.tocsr()
+        adjacency = sp.bmat([[None, interactions], [interactions.T, None]], dtype=np.float32, format='csr')
+        degree = np.asarray(adjacency.sum(axis=1)).ravel()
+        inv_sqrt = np.power(degree, -0.5, where=degree != 0, out=np.zeros_like(degree))
+        scale = sp.diags(inv_sqrt)
+        normalized = (scale @ adjacency @ scale).tocsr()
+        self.R = normalized[:self.n_users, self.n_users:]
+        return normalized
 
-        adj_mat[:self.n_users, self.n_users:] = R
-        adj_mat[self.n_users:, :self.n_users] = R.T
-        adj_mat = adj_mat.todok()
+    @torch.no_grad()
+    def load_item_adj(self, path, features):
+        if os.path.exists(path):
+            return torch.load(path, map_location=self.device)
 
-        def normalized_adj_single(adj):
-            rowsum = np.array(adj.sum(1))
-
-            d_inv = np.power(rowsum, -0.5).flatten()
-            d_inv[np.isinf(d_inv)] = 0.
-            d_mat_inv = sp.diags(d_inv)
-
-            norm_adj = d_mat_inv.dot(adj_mat)
-            norm_adj = norm_adj.dot(d_mat_inv)
-            # norm_adj = adj.dot(d_mat_inv)
-            # print('generate single-normalized adjacency matrix.')
-            return norm_adj.tocoo()
-
-        # norm_adj_mat = normalized_adj_single(adj_mat + sp.eye(adj_mat.shape[0]))
-        norm_adj_mat = normalized_adj_single(adj_mat)
-        norm_adj_mat = norm_adj_mat.tolil()
-        self.R = norm_adj_mat[:self.n_users, self.n_users:]
-        # norm_adj_mat = normalized_adj_single(adj_mat + sp.eye(adj_mat.shape[0]))
-        return norm_adj_mat.tocsr()
+        normalized = F.normalize(features, dim=1)
+        # Retain only top-k neighbors from each row block of cosine similarities.
+        values, neighbors = zip(*[(block @ normalized.T).topk(self.knn_k, dim=1)
+                                  for block in normalized.split(512)])
+        weights = torch.cat(values)
+        inv_sqrt = weights.sum(dim=1).rsqrt()
+        inv_sqrt.masked_fill_(inv_sqrt.isinf(), 0)
+        cols = torch.cat(neighbors).flatten()
+        rows = torch.arange(len(features), device=features.device).repeat_interleave(self.knn_k)
+        weights = inv_sqrt[rows] * weights.flatten() * inv_sqrt[cols]
+        graph = torch.sparse_coo_tensor(torch.stack((rows, cols)), weights,
+                                        (len(features), len(features))).coalesce()
+        with TemporaryDirectory(dir=os.path.dirname(path)) as tmp:
+            pending = os.path.join(tmp, 'graph.pt')
+            torch.save(graph.cpu(), pending)
+            os.replace(pending, path)
+        return graph
 
     def sparse_mx_to_torch_sparse_tensor(self, sparse_mx):
         """Convert a scipy sparse matrix to a torch sparse tensor."""

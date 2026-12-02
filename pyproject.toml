@@ -1,0 +1,24 @@
+[project]
+name = "fitmm-bili2m"
+version = "0.1.0"
+description = "Bili_2M -> MMR/FITMM preprocessing pipeline"
+requires-python = "==3.10.*"
+dependencies = [
+    "numpy==1.26.4",
+    "scipy==1.15.3",
+    "pandas==2.3.3",
+    "pillow==12.0.0",
+    "pyyaml==6.0.3",
+    "tqdm==4.67.1",
+    "lmdb==1.7.5",
+    "xxhash==3.6.0",
+    "torch==2.1.2",
+    "torchvision==0.16.2",
+    "sentence-transformers==2.7.0",
+    "transformers==4.41.2",
+    "tokenizers==0.19.1",
+    "scikit-learn==1.5.2",
+]
+
+[tool.uv]
+python-preference = "only-managed"

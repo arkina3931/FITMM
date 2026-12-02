@@ -139,15 +139,32 @@ def _train_one_hyper(
     logger.info(model)
 
     trainer = get_trainer()(config, model, mg)
-    best_valid_score, best_valid_result, best_test_upon_valid = trainer.fit(
+    best_valid_score, best_valid_result, _ = trainer.fit(
         train_data,
         valid_data=valid_data,
-        test_data=test_data,
         saved=save_model,
     )
     logger.info('best valid result: {}'.format(dict2str(best_valid_result)))
-    logger.info('test result: {}'.format(dict2str(best_test_upon_valid)))
-    return hyper_tuple, best_valid_result, best_test_upon_valid
+    return hyper_tuple, best_valid_result, trainer
+
+
+def _finalize_with_best_valid(config, hyper_ret, test_data, trainers, logger):
+    """Restore the best-on-validation weights and evaluate the test split once.
+
+    Test data is touched exactly once, after every configuration has finished,
+    so no model selection ever sees test scores.
+    """
+    best_idx = _best_result_index(config, hyper_ret)
+    best_trainer = trainers[best_idx]
+    if best_trainer.best_checkpoint is None:
+        raise RuntimeError('No validation checkpoint available for final test')
+    logger.info('Best validation configuration: %s=%s, valid: %s',
+                config['hyper_parameters'],
+                hyper_ret[best_idx][0],
+                dict2str(hyper_ret[best_idx][1]))
+    final_test = best_trainer.evaluate_best(test_data, best_trainer.best_checkpoint)
+    hyper_ret[best_idx] = (hyper_ret[best_idx][0], hyper_ret[best_idx][1], final_test)
+    return best_trainer.best_valid_score, hyper_ret[best_idx][1], final_test
 
 
 def _best_result_index(config, hyper_ret):
@@ -163,19 +180,17 @@ def _log_search_summary(logger, config, hyper_ret):
 
     logger.info('\n============All Over=====================')
     for (p, k, v) in hyper_ret:
-        logger.info('Parameters: {}={},\n best valid: {},\n best test: {}'.format(
+        logger.info('Parameters: {}={},\n best valid: {}'.format(
             config['hyper_parameters'],
             p,
             dict2str(k),
-            dict2str(v),
         ))
 
-    logger.info('\n\n鈻堚枅鈻堚枅鈻堚枅鈻堚枅鈻堚枅鈻堚枅鈻?BEST 鈻堚枅鈻堚枅鈻堚枅鈻堚枅鈻堚枅鈻堚枅鈻堚枅鈻堚枅')
-    logger.info('\tParameters: {}={},\nValid: {},\nTest: {}\n\n'.format(
+    logger.info('\n\n█████████████ BEST ████████████████')
+    logger.info('\tParameters: {}={},\nValid: {}'.format(
         config['hyper_parameters'],
         hyper_ret[best_test_idx][0],
         dict2str(hyper_ret[best_test_idx][1]),
-        dict2str(hyper_ret[best_test_idx][2]),
     ))
 
 
@@ -206,11 +221,17 @@ def _multi_gpu_worker(model, dataset, base_config_dict, save_model, mg, gpu_id, 
                 mg,
                 logger,
             )
+            # The trainer lives in this process, so the test split is scored here.
+            # Cross-process results carry metrics only, never a live model.
+            trainer = result[2]
+            final_test = None
+            if trainer.best_checkpoint is not None:
+                final_test = trainer.evaluate_best(test_data, trainer.best_checkpoint)
             result_queue.put({
                 'type': 'result',
                 'gpu_id': gpu_id,
                 'loop_idx': loop_idx,
-                'result': result,
+                'result': (result[0], result[1], final_test),
             })
         result_queue.put({'type': 'done', 'gpu_id': gpu_id})
     except Exception:
@@ -284,9 +305,14 @@ def _run_multi_gpu_search(model, dataset, config_dict, save_model, mg, config, c
     results.sort(key=lambda x: x[0])
     hyper_ret = [result for _, result in results]
     _log_search_summary(logger, config, hyper_ret)
+    best_idx = _best_result_index(config, hyper_ret)
+    return (hyper_ret[best_idx][1][config['valid_metric'].lower()],
+            hyper_ret[best_idx][1],
+            hyper_ret[best_idx][2])
 
 
 def quick_start(model, dataset, config_dict, save_model=True, mg=False):
+    """Run training. The deprecated save_model argument is accepted for compatibility."""
     # merge config dict
     config = Config(model, dataset, config_dict, mg)
     init_logger(config)
@@ -308,6 +334,7 @@ def quick_start(model, dataset, config_dict, save_model=True, mg=False):
 
     ############ Dataset loadded, run model
     hyper_ret = []
+    trainers = []
     total_loops = len(combinators)
 
     logger.info('\n\n=================================\n\n')
@@ -324,12 +351,18 @@ def quick_start(model, dataset, config_dict, save_model=True, mg=False):
             mg,
             logger,
         )
-        hyper_ret.append(result)
+        # Keep metrics in hyper_ret for logging; the live trainer rides alongside
+        # until the best-on-validation configuration is known.
+        hyper_ret.append((result[0], result[1], {}))
+        trainers.append(result[2])
 
         best_test_idx = _best_result_index(config, hyper_ret)
-        logger.info('鈻堚枅鈻堚枅Current BEST鈻堚枅鈻堚枅:\nParameters: {}={},\n'
-                    'Valid: {},\nTest: {}\n\n\n'.format(config['hyper_parameters'],
-            hyper_ret[best_test_idx][0], dict2str(hyper_ret[best_test_idx][1]), dict2str(hyper_ret[best_test_idx][2])))
+        logger.info('Current BEST:\nParameters: {}={},\nValid: {}\n\n\n'.format(
+            config['hyper_parameters'],
+            hyper_ret[best_test_idx][0],
+            dict2str(hyper_ret[best_test_idx][1])))
 
     # log info
     _log_search_summary(logger, config, hyper_ret)
+
+    return _finalize_with_best_valid(config, hyper_ret, test_data, trainers, logger)

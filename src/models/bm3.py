@@ -56,16 +56,10 @@ class BM3(GeneralRecommender):
             nn.init.xavier_normal_(self.text_trs.weight)
 
     def get_norm_adj_mat(self, interaction_matrix):
-        inter_M = interaction_matrix
-        rows = np.concatenate([inter_M.row, inter_M.col + self.n_users])
-        cols = np.concatenate([inter_M.col + self.n_users, inter_M.row])
-        data = np.ones(rows.shape[0], dtype=np.float32)
-        A = sp.coo_matrix(
-            (data, (rows, cols)),
-            shape=(self.n_users + self.n_items, self.n_users + self.n_items),
-            dtype=np.float32,
-        ).tocsr()
-        A.data[:] = 1.0
+        interactions = interaction_matrix.tocsr(copy=True)
+        interactions.sum_duplicates()
+        interactions.data.fill(1)
+        A = sp.bmat([[None, interactions], [interactions.T, None]], format='csr', dtype=np.float32)
         # norm adj matrix
         sumArr = (A > 0).sum(axis=1)
         # add epsilon to avoid Devide by zero Warning
@@ -153,3 +147,4 @@ class BM3(GeneralRecommender):
         u_online, i_online = self.predictor(u_online), self.predictor(i_online)
         score_mat_ui = torch.matmul(u_online[user], i_online.transpose(0, 1))
         return score_mat_ui
+

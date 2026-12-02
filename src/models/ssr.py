@@ -1198,9 +1198,9 @@ class SpectralGraphSignalProcessor(nn.Module):
         # borders, it's more stable to use fixed splitting, avoid energy changing
         self.fixed_borders = True   #bool(config.get("fixed_borders", True))
 
-        # register these before training
-        self.wavelet_basis = None   # (N, K)
-        self.evals = None
+        # register these before training so they travel with the state dict
+        self.register_buffer("wavelet_basis", None)   # (N, K)
+        self.register_buffer("evals", None)
         self.K = None
         self.borders = None
 

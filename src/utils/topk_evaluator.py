@@ -109,10 +109,11 @@ class TopKEvaluator(object):
             x_df.to_csv(file_path, sep='\t', index=False)
         assert len(pos_len_list) == len(topk_index)
         # if recom right?
-        bool_rec_matrix = []
-        for m, n in zip(pos_items, topk_index):
-            bool_rec_matrix.append([True if i in m else False for i in n])
-        bool_rec_matrix = np.asarray(bool_rec_matrix)
+        bool_rec_matrix = np.asarray([
+            (np.asarray(list(positives) if isinstance(positives, (set, frozenset))
+                        else positives).reshape(-1, 1) == recommended).any(axis=0)
+            for positives, recommended in zip(pos_items, topk_index)
+        ])
 
         # get metrics
         metric_dict = {}

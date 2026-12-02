@@ -37,4 +37,4 @@ if __name__ == '__main__':
 
     from utils.quick_start import quick_start
 
-    quick_start(model=args.model, dataset=args.dataset, config_dict=config_dict, save_model=True)
+    quick_start(model=args.model, dataset=args.dataset, config_dict=config_dict)
