@@ -111,7 +111,7 @@ def _log_checkpoint_info(logger, checkpoint_path, checkpoint):
 
 def parse_args():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--model', '-m', type=str, required=True, help='name of model, e.g. PRISM_STAGE6')
+    parser.add_argument('--model', '-m', type=str, required=True, help='name of model, e.g. PRISM')
     parser.add_argument('--dataset', '-d', type=str, required=True, help='name of dataset, e.g. baby')
     parser.add_argument(
         '--checkpoint',
