@@ -9,6 +9,10 @@ __pycache__/
 /work
 /uv.lock
 
+# Training checkpoints
+saved/
+/src/saved/
+
 # C extensions
 *.so
 
